@@ -17,8 +17,8 @@ Because no two workers ever write to the same data, they cannot get in each othe
 ## 2. What Happens, Step by Step
 
 1. **Find and sort the files.** `BatchTally.listData` finds all 150 `.log` files and sorts them by name. The sort fixes the **merge order** at the end. The files are still read **in parallel** by the workers.
-2. **Hand out the work.** `BatchTally.tally` makes one `LogFileProcessor` job per file and gives them to a thread pool with `invokeAll(tasks)`. Each job reads its file and returns a `FileTally`.
-3. **Wait for every file.** `invokeAll` waits until every job has finished. It has no time limit. If one job fails, the others still finish.
+2. **Hand out the work.** `BatchTally.tally` makes one `LogFileProcessor` job per file and gives them to a thread pool with `invokeAll(tasks)`. Each job opens its file with `LogReaders.open`, reads it, and returns a `FileTally`.
+3. **Wait for every file.** `invokeAll` waits until every job has finished. It has no time limit. If one job fails, the others still finish. If the main thread is interrupted while it waits, `shutdownNow()` stops the workers and the interrupt is passed on.
 4. **Check the results in file-name order.** `BatchTally` calls `Future.get()` on each result, in sorted order. If any job failed, its error is thrown here and the tally stops. Nothing is printed, and the totals stay empty.
 5. **Add it all up.** If every job succeeded, `FileTally.Builder.merge` adds the results together in file-name order. The answer, and the order of the held-run notes, is the same every time.
 
@@ -31,11 +31,14 @@ Because no two workers ever write to the same data, they cannot get in each othe
 | `RunType` | The kinds of run: `Standard` (`STANDARD`) and `QualityHold` (`QUALITY_HOLD`). `RunType.parse` rejects any other text. |
 | `ShiftRecord` | One checked row: line, run, kind of run, number of cases. |
 | `LogParser` | Turns one line of text into a `ShiftRecord`. If the line is broken, the error names the file, the line and the row. |
-| `LogFileProcessor` | One worker job. Gets a reader from `BatchTally.openLog` inside `try-with-resources`, reads one file, and builds its `FileTally`. The reader is always closed, even after an error. |
+| `LogReaders` | Opens each log file and counts every reader opened and closed. |
+| `LogFileProcessor` | One worker job. Gets a reader from `LogReaders.open` inside `try-with-resources`, reads one file, and builds its `FileTally`. The reader is always closed, even after an error. |
 | `FileTally` | One file's counts and held-run notes. Read-only once built. Its `Builder` adds rows and merges other results. |
-| `BatchTally` | The coordinator. Sorts the files, runs the jobs with `invokeAll`, checks every `Future.get()` in file-name order, adds up the results and prints the report. It also owns `openLog` (opens each reader and updates `READERS_OPENED` and `READERS_CLOSED`) and the `generate` and `stress` test tools. |
+| `BatchTally` | The coordinator. Sorts the files, runs the jobs with `invokeAll`, checks every `Future.get()` in file-name order, adds up the results and prints the report. `main` checks the command line and hands `generate` and `stress` to the test tools. |
+| `LogGenerator` | Test tool. Writes the 150 sample logs and `EXPECTED.txt` from a fixed seed. The nightly tally never calls it. |
+| `StressHarness` | Test tool. Runs the tally many times, counts wrong and failed runs, and prints the cause of each failure it shows. The nightly tally never calls it. |
 
-**Who opens and closes files:** `BatchTally.openLog` opens each reader and counts it. `LogFileProcessor` is the only caller, and it uses `try-with-resources`, so Java closes the reader automatically when the block ends.
+**Who opens and closes files:** `LogReaders.open` opens each reader and counts it. `LogFileProcessor` is the only caller, and it uses `try-with-resources`, so Java closes the reader automatically when the block ends.
 
 ---
 
@@ -46,6 +49,9 @@ Because no two workers ever write to the same data, they cannot get in each othe
 | Private counts per worker, added up at the end | Put locks (`synchronized`) or `ConcurrentHashMap` around the shared totals | With no shared data there is nothing to lock and nothing to get wrong. Locks would also make workers wait for each other. |
 | `invokeAll` and then `Future.get()` on every result | Start `Runnable` jobs and never check them | `Future.get()` gives back a worker's error, so failures can never be hidden again. |
 | `try-with-resources` | Calling `close()` by hand | Java always closes the reader, even when an error happens half-way through a file. |
+| Readers opened by their own class, `LogReaders` | Workers calling back into `BatchTally.openLog` | Workers do not depend on the coordinator, and there is still one place that counts every open and close. |
+| `LogGenerator` and `StressHarness` as their own classes | Keeping `generate` and `stress` inside `BatchTally` | `BatchTally` stays focused on the nightly job. The test tools can be changed without touching it. |
+| `shutdownNow()` if the main thread is interrupted | Only `shutdown()` | `shutdown()` lets workers keep reading files nobody will look at. `shutdownNow()` interrupts them. |
 | Read-only `FileTally` (`Map.copyOf`, `List.copyOf`) | Maps and lists that can still be changed | Once a worker hands back its result, nobody can change it by accident. |
 | `sealed interface RunType` | Plain text compared with `if` statements | Unknown run types are rejected, and the compiler checks that every `switch` handles every kind of run (see section 6). |
 

@@ -16,11 +16,11 @@ The program also checks every row as it reads it, so a broken row cannot quietly
 
 | File | What it is |
 | :--- | :--- |
-| [DIAGNOSIS.md](DIAGNOSIS.md) | What was wrong with the starter code, why, and which problem is most dangerous. It is the first commit in this repository, made before any code change. |
+| [DIAGNOSIS.md](DIAGNOSIS.md) | What was wrong with the starter code, why, and which problem is most dangerous. It is the oldest commit in this repository (`e531365`), made before any code change. `git log` lists the newest commit first, so it appears at the bottom. |
 | [DESIGN.md](DESIGN.md) | How the fixed program works, why it was built this way, and how to add `"REWORK"` runs safely. |
 | [build.sh](build.sh) | One command that compiles everything, runs the tests, and (with `verify`) runs the stress checks. Needs JDK 21. |
-| [src/main/java/](src/main/java/) | The program: `RunType`, `ShiftRecord`, `LogParser`, `LogFileProcessor`, `FileTally`, `BatchTally`. |
-| [src/test/java/BatchTallyTest.java](src/test/java/BatchTallyTest.java) | 11 tests. No test library is needed. A failing test prints its name, the expected value and the actual value, and exits with code `1`. |
+| [src/main/java/](src/main/java/) | The program: `RunType`, `ShiftRecord`, `LogParser`, `LogReaders`, `LogFileProcessor`, `FileTally`, `BatchTally`, plus the test tools `LogGenerator` and `StressHarness`. |
+| [src/test/java/BatchTallyTest.java](src/test/java/BatchTallyTest.java) | 15 tests. No test library is needed. A failing test prints its name, the expected value and the actual value, and exits with code `1`. |
 | [data/EXPECTED.txt](data/EXPECTED.txt) | The correct answer for the 150 files: `822257,73815,740` (shippable total, held cases, held-run notes). |
 | [pom.xml](pom.xml) | Maven project file set to Java 21 and UTF-8. |
 
@@ -32,12 +32,13 @@ You need **JDK 21**. Nothing else is needed.
 
 | Command | What it does | What you should see |
 | :--- | :--- | :--- |
-| `./build.sh` | Compiles the program and the tests, then runs the 11 tests. | `All BatchTallyTest checks passed (11/11).` and exit code `0` |
-| `./build.sh verify` | Does `./build.sh`, then runs `tally 16`, `stress 100 1` and `stress 200 16`. | 11/11 tests pass, the totals below, `0 wrong`, and every reader closed (`15000/15000` and `30000/30000`) |
+| `./build.sh` | Compiles the program and the tests, then runs the 15 tests. | `All BatchTallyTest checks passed (15/15).` and exit code `0` |
+| `./build.sh verify` | Does `./build.sh`, then runs `tally 16`, `stress 100 1` and `stress 200 16`. | 15/15 tests pass, the totals below, `0 wrong`, and every reader closed (`15000/15000` and `30000/30000`) |
 | `java -cp target/classes BatchTally tally 16` | Runs one nightly tally with 16 worker threads. (`tally` with no number, or `run`, uses 8 threads.) | `LINE_A: 272569`, `LINE_B: 275978`, `LINE_C: 273710`, `Held cases: 73815 (740 held runs)`, `Grand shippable total: 822257` |
 | `java -cp target/classes BatchTally generate` | Rebuilds the 150 log files and `data/EXPECTED.txt` from a fixed random seed. | `Generated 150 files. Expected: grand total 822257, held cases 73815, 740 held-run notes.` |
 | `java -cp target/classes BatchTally stress 100 1` | Runs the tally 100 times with 1 thread and counts wrong answers. | `0 wrong`, `100 correct`, `opened: 15000, closed: 15000` |
 | `java -cp target/classes BatchTally stress 200 16` | Runs the tally 200 times with 16 threads and counts wrong answers. | `0 wrong`, `200 correct`, `opened: 30000, closed: 30000` |
+| `java -cp target/classes BatchTally tally zero` | Any unknown command, extra word, or number that is not a whole number of at least 1. | A clear message (for example `threads must be a whole number, got: 'zero'`), the usage line, and exit code `2`. Nothing is run. |
 
 ### Verbatim Captured Output (`./build.sh verify` on JDK 21)
 
@@ -53,7 +54,11 @@ You need **JDK 21**. Nothing else is needed.
 [PASS] batchTallyMergesInFileNameOrder
 [PASS] batchTallyFailsWholeRunWhenOneWorkerFails
 [PASS] batchTallyMatchesExpectedTotals
-All BatchTallyTest checks passed (11/11).
+[PASS] reportPrintsLinesInNameOrder
+[PASS] commandLineParsesArgumentsAndRejectsBadOnes
+[PASS] generatorWritesLogsMatchingItsExpectedFile
+[PASS] stressHarnessReportsFailuresWithTheirCause
+All BatchTallyTest checks passed (15/15).
 Shippable cases per line:
   LINE_A: 272569
   LINE_B: 275978
@@ -79,22 +84,27 @@ Each class has one job.
 | [RunType.java](src/main/java/RunType.java) | The kinds of run: `Standard` and `QualityHold`. `RunType.parse` turns the text `STANDARD` or `QUALITY_HOLD` into a `RunType`, and rejects anything else (including `null` and blank). It is a `sealed interface`, so no other kinds can exist. |
 | [ShiftRecord.java](src/main/java/ShiftRecord.java) | Holds one checked row: `lineId`, `runId`, `runType`, `cases`. Refuses `null` or blank ids, a `null` run type, and negative cases. Zero cases is allowed. |
 | [LogParser.java](src/main/java/LogParser.java) | Turns one line of text into a `ShiftRecord`. Skips blank lines. If a line is broken, the error names the file, the line number and the row. |
-| [LogFileProcessor.java](src/main/java/LogFileProcessor.java) | One worker job for one file. Gets a reader from `BatchTally.openLog` inside `try-with-resources`, reads every line, and builds that file's `FileTally`. The reader is always closed, even if something goes wrong. |
+| [LogFileProcessor.java](src/main/java/LogFileProcessor.java) | One worker job for one file. Gets a reader from `LogReaders.open` inside `try-with-resources`, reads every line, and builds that file's `FileTally`. The reader is always closed, even if something goes wrong. If an `IOException` happens, the message says whether it was while opening, reading (with the line number) or closing. |
+| [LogReaders.java](src/main/java/LogReaders.java) | Opens each log file as UTF-8 and counts every reader opened and closed (`OPENED`, `CLOSED`), so tests and the stress tool can prove nothing is left open. |
 | [FileTally.java](src/main/java/FileTally.java) | The counts for one file: shippable cases per line, held cases, and held-run notes. Once built it cannot be changed. Its `Builder` adds rows and merges other `FileTally` results, using `Math.addExact` so a total can never overflow silently. |
-| [BatchTally.java](src/main/java/BatchTally.java) | The coordinator. Finds and sorts the files, runs the workers with `ExecutorService.invokeAll`, checks each `Future.get()` in file-name order, adds up the results, and prints the report. It also owns `openLog` (opens each reader and updates `READERS_OPENED` and `READERS_CLOSED`) and the `generate` and `stress` test tools. |
+| [BatchTally.java](src/main/java/BatchTally.java) | The coordinator. Finds and sorts the files, runs the workers with `ExecutorService.invokeAll`, checks each `Future.get()` in file-name order, adds up the results, and prints the report. `main` checks the command line (`parseCommand`) and hands `generate` and `stress` to the test tools below. |
+| [LogGenerator.java](src/main/java/LogGenerator.java) | Test tool. Writes the 150 sample logs and `EXPECTED.txt` from a fixed seed. Not used by the nightly tally. |
+| [StressHarness.java](src/main/java/StressHarness.java) | Test tool. Runs the tally many times, counts wrong and failed runs, prints the cause of the first few failures, and reports the reader counts. Not used by the nightly tally. |
 
 ### Scope Boundaries
 
-- `BatchTally` opens every reader (in `openLog`) and counts every open and close. It does **not** read rows or split CSV text.
-- `LogFileProcessor` decides when a reader is closed: it calls `BatchTally.openLog` inside `try-with-resources`, so the reader closes when the block ends, even after an error.
+- `LogReaders` opens every reader and counts every open and close. `BatchTally` does **not** open files, read rows or split CSV text, and workers do not call back into `BatchTally`.
+- `LogFileProcessor` decides when a reader is closed: it calls `LogReaders.open` inside `try-with-resources`, so the reader closes when the block ends, even after an error.
+- `LogGenerator` and `StressHarness` are test tools. The nightly tally never calls them.
+- One `BatchTally` object is meant for one caller. `tally` is `synchronized`, so two calls on the same object cannot mix their results, but its result fields should be read by the thread that called `tally`.
 - `LogParser` is the only place that splits CSV text.
 - `FileTally.Builder` is the only place that adds numbers together and removes duplicate notes.
 
 ### Step-by-Step Data Flow
 
 1. **Find and sort the files.** `BatchTally.listData` finds every `*.log` file in `data/` and sorts them by file name. The sort fixes the **merge order** at the end. The files themselves are still read **in parallel** by the worker threads.
-2. **Run the workers.** `BatchTally.tally` makes one `LogFileProcessor` job per file and hands them all to a thread pool with `invokeAll(tasks)`. Each worker fills its own private `FileTally.Builder`, so workers never share data while they run.
-3. **Wait for everyone.** `invokeAll` waits until **every** file has finished. It has no time limit and does not stop other workers when one fails.
+2. **Run the workers.** `BatchTally.tally` makes one `LogFileProcessor` job per file and hands them all to a thread pool with `invokeAll(tasks)`. Each worker opens its file with `LogReaders.open` and fills its own private `FileTally.Builder`, so workers never share data while they run.
+3. **Wait for everyone.** `invokeAll` waits until **every** file has finished. It has no time limit and does not stop other workers when one fails. If the main thread is interrupted while it waits, `shutdownNow()` stops the workers and the `InterruptedException` is passed on.
 4. **Check the results in file-name order.** `BatchTally` calls `Future.get()` on each result, in the same order as the sorted files. If a worker failed, its exception is thrown at that point and the tally stops. Nothing is printed, and `totals`, `heldCases` and `warnings` stay empty.
 5. **Add everything up.** If every worker succeeded, `FileTally.Builder.merge` adds the results together one by one, in file-name order. So the answer, and the order of the notes, is the same on every run.
 
@@ -109,7 +119,7 @@ The starter code's problems are explained in [DIAGNOSIS.md](DIAGNOSIS.md). The s
 | Wrong shippable and held totals when many threads run | 16 workers changed the same `HashMap` (`totals`) and `long` (`heldCases`) at the same time, so some additions were lost. | Each worker counts into its own private `FileTally.Builder`. Only the main thread adds the results together, after all workers finish. |
 | Workers crashing (`ConcurrentModificationException`, 50 of 200 runs) | Workers read and changed the same `ArrayList` of notes at the same time. | Each worker keeps its own notes. The main thread merges them, and a `LinkedHashSet` removes duplicates. |
 | Failures were hidden and partial totals were printed | Nothing checked whether each worker finished properly. | Workers are `Callable<FileTally>` jobs. `BatchTally` checks every `Future.get()` and fails the whole tally on the first error it finds, with no partial totals. |
-| Files never closed (`30,000` opened, `0` closed) | `openLog` returned a reader that nobody closed. | `LogFileProcessor` uses `BatchTally.openLog` inside `try-with-resources`, so every reader is closed. |
+| Files never closed (`30,000` opened, `0` closed) | `openLog` returned a reader that nobody closed. | `LogFileProcessor` uses `LogReaders.open` inside `try-with-resources`, so every reader is closed. |
 | Run types checked as plain text | Only `"STANDARD"` and `"QUALITY_HOLD"` were checked with `if` statements, so any other run type was quietly not counted (DIAGNOSIS.md, Section 3, item 5). | `RunType` is a `sealed interface`. Unknown text is rejected by `RunType.parse`, and the code uses a `switch` with no `default` branch. |
 
 ---
@@ -120,7 +130,10 @@ The starter code's problems are explained in [DIAGNOSIS.md](DIAGNOSIS.md). The s
 | :--- | :--- | :--- |
 | Give each worker its own private counts, then add them up at the end | Locks (`synchronized`) or `ConcurrentHashMap` around shared data | No shared data means no lost updates and no crashes, with nothing to lock. Work still runs in parallel. Adding up in file-name order gives the same answer every time. |
 | `invokeAll(tasks)` and then check every `Future.get()` | Starting `Runnable` jobs and not checking them | `invokeAll` waits for every worker, so every reader is closed before we look at results. `Future.get()` passes a worker's exception back to us, so failures are never hidden. |
-| `try-with-resources` in `LogFileProcessor`, reader made by `BatchTally.openLog` | Closing readers by hand | Java closes the reader automatically, even after an error. `openLog` stays the one place that counts opens and closes. |
+| `try-with-resources` in `LogFileProcessor`, reader made by `LogReaders.open` | Closing readers by hand | Java closes the reader automatically, even after an error. `LogReaders` stays the one place that counts opens and closes. |
+| Readers opened by their own class, `LogReaders` | Workers calling back into `BatchTally.openLog` | Workers do not depend on the coordinator, and there is still one place that counts every open and close. |
+| `LogGenerator` and `StressHarness` as their own classes | Keeping `generate` and `stress` inside `BatchTally` | `BatchTally` stays focused on the nightly job. The test tools can be changed without touching it. |
+| `shutdownNow()` if the main thread is interrupted while waiting | Only `shutdown()` | `shutdown()` lets running workers carry on with files nobody will look at. `shutdownNow()` interrupts them, and the `InterruptedException` is passed on to the caller. |
 | Read-only results (`ShiftRecord` record, `FileTally` with `Map.copyOf` and `List.copyOf`) | Objects that can be changed later | Once a worker hands back its result, nobody can change it by accident. |
 | `sealed interface RunType` with `Standard` and `QualityHold` | Plain text and `if`/`else` chains | Unknown run types are rejected when the row is read, and the compiler checks that every `switch` handles every kind of run. |
 
@@ -186,8 +199,10 @@ The person fixing the problem knows exactly which file and line to open, instead
 | File cannot be opened, read or closed | `IOException` | `LogFileProcessor.call` | `Failed opening <file>`, `Failed reading <file> at line <n>`, or `Failed closing <file> after reading <n> lines`, plus the original error as `cause` |
 | Any worker fails | The worker's own exception | `BatchTally.tally` (taken out of `Future.get()`) | Same as above. Thrown after every file has finished. No totals are printed. |
 | A total grows past the largest `long` | `ArithmeticException` | `FileTally.Builder` (`Math.addExact`) | Java's standard overflow message |
-| The main thread is interrupted while waiting | `InterruptedException` | `invokeAll` inside `BatchTally.tally` | Java's standard message |
-| A method gets `null`, or a number below 1 for `threads` or `runs` | `NullPointerException` or `IllegalArgumentException` | `FileTally`, `LogParser`, `LogFileProcessor`, `BatchTally` | The argument name and, for numbers, the bad value |
+| The main thread is interrupted while waiting | `InterruptedException` | `invokeAll` inside `BatchTally.tally`, which then calls `shutdownNow()` to interrupt the workers | Java's standard message |
+| A method gets `null`, or a number below 1 for `threads` or `runs` | `NullPointerException` or `IllegalArgumentException` | `FileTally`, `LogParser`, `LogReaders`, `LogFileProcessor`, `BatchTally`, `StressHarness` | The argument name and, for numbers, the bad value |
+| Bad command line (unknown command, extra words, a number that is not a whole number of at least 1) | `IllegalArgumentException`, caught in `main` | `BatchTally.parseCommand` | The bad word or value, then the usage line. Exit code `2`. |
+| A run fails during `stress` | Counted, not thrown | `StressHarness.stress` | The run number, its totals, and `failed with: <the exception>` for the first 10 bad runs |
 
 ---
 
@@ -210,8 +225,14 @@ Each test checks one rule. The tests run in this order.
 | `batchTallyMergesInFileNameOrder` | `listData` sorts files by name, and the tally lists held-run notes in file-name order with duplicates removed. |
 | `batchTallyFailsWholeRunWhenOneWorkerFails` | A bad row in one file, or one unreadable file, fails the whole tally. No partial totals are kept, and every opened reader is closed. |
 | `batchTallyMatchesExpectedTotals` | The real 150 files give exactly the numbers in `data/EXPECTED.txt` with 16 threads, and all 150 readers are closed. |
+| `reportPrintsLinesInNameOrder` | The printed report lists lines in name order, then held cases, then the grand total, exactly as before. |
+| `commandLineParsesArgumentsAndRejectsBadOnes` | `run`, `tally [threads]`, `generate` and `stress [runs] [threads]` parse with the same defaults as before. Unknown commands, extra words, non-numbers and numbers below 1 are rejected with exact messages. |
+| `generatorWritesLogsMatchingItsExpectedFile` | `generate` (in a temporary folder) removes old logs, writes 150 files and an `EXPECTED.txt` equal to the one in `data/`, and a real tally of those files matches it. |
+| `stressHarnessReportsFailuresWithTheirCause` | `stress` counts correct runs, counts failed runs, prints the exception that caused each failure, and every reader is closed. |
 
-**Not covered by these tests:** the command-line `main` method and `generate`. Both are run by hand with the commands in section 2.
+The tests are listed once, by name and method, in `allTests()`. A test cannot be listed but never run.
+
+**Not covered by these tests:** the last few lines of `main` (printing the usage line and calling `System.exit`). The argument parsing they depend on is tested through `parseCommand`.
 
 ### Before & After Metrics
 
@@ -228,4 +249,4 @@ The "before" numbers come from [DIAGNOSIS.md](DIAGNOSIS.md). The "after" numbers
 ### Kept on Purpose
 
 - The printed report looks exactly as before (`Shippable cases per line:`, `Held cases:`, `Grand shippable total:`), and so does the held-run note (`Held: <cases> cases on <lineId>, run <runId>`). Anything that reads this output still works.
-- The commands `tally`, `generate` and `stress` are unchanged, so the checks in `DIAGNOSIS.md` and `build.sh` still run the same way.
+- The commands `tally`, `generate` and `stress` and their defaults are unchanged, so the checks in `DIAGNOSIS.md` and `build.sh` still run the same way. The one difference: an unknown command used to run a tally quietly, and now it is rejected with a message and exit code `2`.
