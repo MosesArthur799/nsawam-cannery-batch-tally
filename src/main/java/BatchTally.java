@@ -1,7 +1,5 @@
-import java.io.BufferedReader;
-import java.io.FileReader;
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
+import java.io.PrintStream;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -9,19 +7,14 @@ import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Random;
-import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
-import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
 
 // Nsawam Cannery: nightly production tally.
 // Reads the day's shift logs, one file per production line per shift, and totals
@@ -31,53 +24,109 @@ import java.util.concurrent.atomic.AtomicInteger;
 // How the work is shared: each worker reads one file into its own FileTally.
 // Workers never touch shared data. When every worker is done, this class adds
 // the FileTally results together, one by one, in file-name order.
+//
+// The test tools live in their own classes: LogGenerator writes the sample logs and
+// StressHarness runs the tally many times. main() only picks which one to run.
 public class BatchTally {
 
-    static final int FILES = 150;
-    static final int RECORDS_PER_FILE = 60;
     static final Path DATA = Paths.get("data");
 
-    private static final String DEFAULT_COMMAND = "run";
-    private static final int DEFAULT_TALLY_THREADS = 8;
-    private static final int DEFAULT_STRESS_RUNS = 200;
-    private static final int DEFAULT_STRESS_THREADS = 16;
+    static final int DEFAULT_TALLY_THREADS = 8;
+    static final int DEFAULT_STRESS_RUNS = 200;
+    static final int DEFAULT_STRESS_THREADS = 16;
     private static final String LOG_GLOB = "*.log";
-    private static final String EXPECTED_FILENAME = "EXPECTED.txt";
-    private static final String LINE_PREFIX = "LINE_";
-    private static final int PRODUCTION_LINE_COUNT = 3;
-    private static final long GENERATOR_SEED = 42L;
-    private static final int MIN_CASES_PER_RUN = 40;
-    private static final int CASES_RANDOM_BOUND = 121;
-    private static final int HOLD_PROBABILITY_DENOMINATOR = 12;
-    private static final int MAX_STRESS_ERRORS_SHOWN = 10;
+    private static final int EXIT_BAD_ARGUMENTS = 2;
+    private static final String USAGE =
+            "Usage: BatchTally [run | tally [threads] | generate | stress [runs] [threads]]";
 
-    // Results of the last tally. Only the main thread writes these, after all workers finish.
+    // Results of the last tally. Only the thread that called tally() writes these, after all
+    // workers finish. One BatchTally is meant for one caller: tally() is synchronized so two
+    // calls on the same instance cannot mix their results, but read the fields from the same
+    // thread that called tally().
     final Map<String, Long> totals = new HashMap<>();   // shippable cases per production line
     long heldCases = 0;                                   // quality-hold cases, counted apart
     final List<String> warnings = new ArrayList<>();     // one note per held run, for the morning shift
 
-    // Counts every log reader opened and closed. The stress mode reports them.
-    static final AtomicInteger READERS_OPENED = new AtomicInteger();
-    static final AtomicInteger READERS_CLOSED = new AtomicInteger();
+    /** One parsed command line. runs is only used by "stress". */
+    record Command(String name, int runs, int threads) {
+    }
 
     public static void main(String[] args) throws Exception {
-        String cmd = args.length > 0 ? args[0] : DEFAULT_COMMAND;
-        switch (cmd) {
-            case "generate" -> generate();
-            case "stress" -> stress(
-                    args.length > 1 ? Integer.parseInt(args[1]) : DEFAULT_STRESS_RUNS,
-                    args.length > 2 ? Integer.parseInt(args[2]) : DEFAULT_STRESS_THREADS);
-            case "tally" -> new BatchTally().runOnce(
-                    args.length > 1 ? Integer.parseInt(args[1]) : DEFAULT_TALLY_THREADS);
-            default -> new BatchTally().runOnce(DEFAULT_TALLY_THREADS);
+        Command command;
+        try {
+            command = parseCommand(args);
+        } catch (IllegalArgumentException e) {
+            System.err.println(e.getMessage());
+            System.err.println(USAGE);
+            System.exit(EXIT_BAD_ARGUMENTS);
+            return;
         }
+        switch (command.name()) {
+            case "generate" -> LogGenerator.generate(DATA, System.out);
+            case "stress" -> StressHarness.stress(DATA, command.runs(), command.threads(), System.out);
+            default -> new BatchTally().runOnce(DATA, command.threads(), System.out);
+        }
+    }
+
+    /**
+     * Turns the command-line words into a Command. "run" (or no words at all) is a tally with
+     * the default thread count. Unknown commands, extra words and numbers that are not
+     * whole numbers of at least 1 are rejected with a clear message.
+     */
+    static Command parseCommand(String[] args) {
+        Objects.requireNonNull(args, "args must not be null");
+        String name = args.length > 0 ? args[0] : "run";
+        return switch (name) {
+            case "run" -> {
+                expectAtMost(args, 1, name);
+                yield new Command("tally", 0, DEFAULT_TALLY_THREADS);
+            }
+            case "tally" -> {
+                expectAtMost(args, 2, name);
+                yield new Command("tally", 0, positiveInt(args, 1, "threads", DEFAULT_TALLY_THREADS));
+            }
+            case "generate" -> {
+                expectAtMost(args, 1, name);
+                yield new Command("generate", 0, 0);
+            }
+            case "stress" -> {
+                expectAtMost(args, 3, name);
+                yield new Command("stress",
+                        positiveInt(args, 1, "runs", DEFAULT_STRESS_RUNS),
+                        positiveInt(args, 2, "threads", DEFAULT_STRESS_THREADS));
+            }
+            default -> throw new IllegalArgumentException("Unknown command: '" + name + "'");
+        };
+    }
+
+    private static void expectAtMost(String[] args, int maxWords, String command) {
+        if (args.length > maxWords) {
+            throw new IllegalArgumentException("Too many arguments for '" + command + "': expected at most "
+                    + (maxWords - 1) + ", got " + (args.length - 1));
+        }
+    }
+
+    private static int positiveInt(String[] args, int index, String argName, int defaultValue) {
+        if (args.length <= index) {
+            return defaultValue;
+        }
+        int value;
+        try {
+            value = Integer.parseInt(args[index].trim());
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException(argName + " must be a whole number, got: '" + args[index] + "'", e);
+        }
+        if (value < 1) {
+            throw new IllegalArgumentException(argName + " must be >= 1, got: " + value);
+        }
+        return value;
     }
 
     long tally(int threads) throws Exception {
         return tally(DATA, threads);
     }
 
-    long tally(Path dataDir, int threads) throws Exception {
+    synchronized long tally(Path dataDir, int threads) throws Exception {
         Objects.requireNonNull(dataDir, "dataDir must not be null");
         if (threads < 1) {
             throw new IllegalArgumentException("threads must be >= 1, got: " + threads);
@@ -99,6 +148,11 @@ public class BatchTally {
         List<Future<FileTally>> futures;
         try {
             futures = pool.invokeAll(tasks);
+        } catch (InterruptedException e) {
+            // Someone wants this thread to stop. Interrupt the workers too, so they do not
+            // keep reading files that nobody will look at, then pass the interrupt on.
+            pool.shutdownNow();
+            throw e;
         } finally {
             pool.shutdown();
         }
@@ -116,8 +170,8 @@ public class BatchTally {
         warnings.addAll(result.warnings());
 
         long grand = 0L;
-        for (long v : totals.values()) {
-            grand = Math.addExact(grand, v);
+        for (long lineTotal : totals.values()) {
+            grand = Math.addExact(grand, lineTotal);
         }
         return grand;
     }
@@ -140,122 +194,35 @@ public class BatchTally {
         }
     }
 
-    void runOnce(int threads) throws Exception {
-        long grand = tally(threads);
-        System.out.println("Shippable cases per line:");
+    /** Runs one tally and prints the morning report. */
+    void runOnce(Path dataDir, int threads, PrintStream out) throws Exception {
+        long grand = tally(dataDir, threads);
+        printReport(grand, out);
+    }
+
+    /** Prints the report for the last tally. Takes the stream as an argument so tests can read it. */
+    void printReport(long grand, PrintStream out) {
+        Objects.requireNonNull(out, "out must not be null");
+        out.println("Shippable cases per line:");
         // A TreeMap keeps the lines sorted by name: LINE_A, LINE_B, LINE_C.
         Map<String, Long> sortedTotals = new TreeMap<>(totals);
         for (Map.Entry<String, Long> entry : sortedTotals.entrySet()) {
-            System.out.println("  " + entry.getKey() + ": " + entry.getValue());
+            out.println("  " + entry.getKey() + ": " + entry.getValue());
         }
-        System.out.println("Held cases: " + heldCases + " (" + warnings.size() + " held runs)");
-        System.out.println("Grand shippable total: " + grand);
-    }
-
-    static BufferedReader openLog(Path f) throws IOException {
-        Objects.requireNonNull(f, "file must not be null");
-        FileReader fileReader = new FileReader(f.toFile(), StandardCharsets.UTF_8);
-        READERS_OPENED.incrementAndGet();
-        return new BufferedReader(fileReader) {
-            private final AtomicBoolean closed = new AtomicBoolean(false);
-
-            @Override
-            public void close() throws IOException {
-                try {
-                    super.close();
-                } finally {
-                    if (closed.compareAndSet(false, true)) {
-                        READERS_CLOSED.incrementAndGet();
-                    }
-                }
-            }
-        };
+        out.println("Held cases: " + heldCases + " (" + warnings.size() + " held runs)");
+        out.println("Grand shippable total: " + grand);
     }
 
     static List<Path> listData(Path dataDir) throws IOException {
         Objects.requireNonNull(dataDir, "dataDir must not be null");
-        List<Path> out = new ArrayList<>();
-        try (DirectoryStream<Path> ds = Files.newDirectoryStream(dataDir, LOG_GLOB)) {
-            for (Path p : ds) {
-                out.add(p);
+        List<Path> logFiles = new ArrayList<>();
+        try (DirectoryStream<Path> entries = Files.newDirectoryStream(dataDir, LOG_GLOB)) {
+            for (Path entry : entries) {
+                logFiles.add(entry);
             }
         }
         // Every file is in the same folder, so sorting the full paths sorts them by file name.
-        Collections.sort(out);
-        return out;
-    }
-
-    // ---------------------------------------------------------------- generate
-    static void generate() throws IOException {
-        Files.createDirectories(DATA);
-        for (Path p : listData(DATA)) {
-            Files.delete(p);
-        }
-        String standardToken = new RunType.Standard().csvToken();
-        String heldToken = new RunType.QualityHold().csvToken();
-        Random rnd = new Random(GENERATOR_SEED);
-        long expectedGrand = 0, expectedScalar = 0;
-        Set<String> expectedWarnings = new HashSet<>();
-        for (int i = 0; i < FILES; i++) {
-            StringBuilder sb = new StringBuilder();
-            String lineId = LINE_PREFIX + (char) ('A' + (i % PRODUCTION_LINE_COUNT));
-            int shift = i / PRODUCTION_LINE_COUNT + 1;
-            for (int j = 0; j < RECORDS_PER_FILE; j++) {
-                String runId = lineId + "-S" + shift + "-" + (j + 1);
-                long cases = MIN_CASES_PER_RUN + rnd.nextInt(CASES_RANDOM_BOUND);
-                if (rnd.nextInt(HOLD_PROBABILITY_DENOMINATOR) == 0) {
-                    sb.append(lineId).append(',').append(runId).append(',').append(heldToken).append(',').append(cases).append('\n');
-                    expectedScalar += cases;
-                    expectedWarnings.add(FileTally.formatHeldWarning(lineId, runId, cases));
-                } else {
-                    sb.append(lineId).append(',').append(runId).append(',').append(standardToken).append(',').append(cases).append('\n');
-                    expectedGrand += cases;
-                }
-            }
-            Files.writeString(DATA.resolve(String.format("%s_shift%02d.log", lineId, shift)), sb.toString());
-        }
-        Files.writeString(DATA.resolve(EXPECTED_FILENAME),
-                expectedGrand + "," + expectedScalar + "," + expectedWarnings.size() + "\n");
-        System.out.println("Generated " + FILES + " files. Expected: grand total " + expectedGrand
-                + ", held cases " + expectedScalar + ", " + expectedWarnings.size() + " held-run notes.");
-    }
-
-    // ---------------------------------------------------------------- stress
-    static void stress(int runs, int threads) throws Exception {
-        if (runs < 1) {
-            throw new IllegalArgumentException("runs must be >= 1, got: " + runs);
-        }
-        if (threads < 1) {
-            throw new IllegalArgumentException("threads must be >= 1, got: " + threads);
-        }
-        String[] e = Files.readString(DATA.resolve(EXPECTED_FILENAME)).trim().split(",");
-        long expGrand = Long.parseLong(e[0]), expScalar = Long.parseLong(e[1]);
-        int expWarnings = Integer.parseInt(e[2]);
-        READERS_OPENED.set(0);
-        READERS_CLOSED.set(0);
-        int wrong = 0, crashedRuns = 0, shown = 0;
-        for (int i = 0; i < runs; i++) {
-            BatchTally job = new BatchTally();
-            long grand = 0;
-            boolean workerThrew = false;
-            try {
-                grand = job.tally(threads);
-            } catch (Exception ex) {
-                workerThrew = true;
-            }
-            // A worker failure now reaches tally() as an exception, so that is what "crashed" means here.
-            boolean crashed = workerThrew;
-            boolean bad = workerThrew || grand != expGrand || job.heldCases != expScalar || job.warnings.size() != expWarnings;
-            if (crashed) crashedRuns++;
-            if (bad) wrong++;
-            if ((crashed || bad) && shown++ < MAX_STRESS_ERRORS_SHOWN) {
-                System.out.println("run " + i + ": grand " + grand + " (expected " + expGrand + "), held cases "
-                        + job.heldCases + " (expected " + expScalar + "), held-run notes " + job.warnings.size()
-                        + " (expected " + expWarnings + ")" + (crashed ? ", a worker thread crashed" : ""));
-            }
-        }
-        System.out.println("--- " + runs + " runs on " + threads + " threads: " + wrong + " wrong, "
-                + crashedRuns + " with a crashed worker, " + (runs - wrong) + " correct");
-        System.out.println("--- log readers opened: " + READERS_OPENED.get() + ", closed: " + READERS_CLOSED.get());
+        Collections.sort(logFiles);
+        return logFiles;
     }
 }
