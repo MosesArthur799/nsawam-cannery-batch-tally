@@ -1,11 +1,15 @@
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
+import java.io.PrintStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -18,7 +22,7 @@ import java.util.Optional;
  */
 public final class BatchTallyTest {
 
-    /** A piece of code that is expected to throw an exception. */
+    /** A piece of code to run: a whole test, or one call that a check expects to throw. */
     private interface Action {
         void run() throws Exception;
     }
@@ -26,18 +30,34 @@ public final class BatchTallyTest {
     private static int passed = 0;
     private static int failed = 0;
 
+    /**
+     * Every test, in the order it runs. The name and the method are written side by side
+     * in one place, so a test cannot be listed but never run, or run under the wrong name.
+     */
+    private static Map<String, Action> allTests() {
+        Map<String, Action> tests = new LinkedHashMap<>();
+        tests.put("runTypeAcceptsOnlyKnownValues", BatchTallyTest::runTypeAcceptsOnlyKnownValues);
+        tests.put("shiftRecordRejectsBadValues", BatchTallyTest::shiftRecordRejectsBadValues);
+        tests.put("logParserReportsFileLineAndRowForBadRows", BatchTallyTest::logParserReportsFileLineAndRowForBadRows);
+        tests.put("logFileProcessorAlwaysClosesItsReader", BatchTallyTest::logFileProcessorAlwaysClosesItsReader);
+        tests.put("fileTallyCannotBeChangedAfterItIsBuilt", BatchTallyTest::fileTallyCannotBeChangedAfterItIsBuilt);
+        tests.put("fileTallyMergeAddsCountsAndDropsDuplicateNotes", BatchTallyTest::fileTallyMergeAddsCountsAndDropsDuplicateNotes);
+        tests.put("totalsNeverOverflowSilently", BatchTallyTest::totalsNeverOverflowSilently);
+        tests.put("methodsRejectBadArguments", BatchTallyTest::methodsRejectBadArguments);
+        tests.put("batchTallyMergesInFileNameOrder", BatchTallyTest::batchTallyMergesInFileNameOrder);
+        tests.put("batchTallyFailsWholeRunWhenOneWorkerFails", BatchTallyTest::batchTallyFailsWholeRunWhenOneWorkerFails);
+        tests.put("batchTallyMatchesExpectedTotals", BatchTallyTest::batchTallyMatchesExpectedTotals);
+        tests.put("reportPrintsLinesInNameOrder", BatchTallyTest::reportPrintsLinesInNameOrder);
+        tests.put("commandLineParsesArgumentsAndRejectsBadOnes", BatchTallyTest::commandLineParsesArgumentsAndRejectsBadOnes);
+        tests.put("generatorWritesLogsMatchingItsExpectedFile", BatchTallyTest::generatorWritesLogsMatchingItsExpectedFile);
+        tests.put("stressHarnessReportsFailuresWithTheirCause", BatchTallyTest::stressHarnessReportsFailuresWithTheirCause);
+        return tests;
+    }
+
     public static void main(String[] args) throws Exception {
-        run("runTypeAcceptsOnlyKnownValues");
-        run("shiftRecordRejectsBadValues");
-        run("logParserReportsFileLineAndRowForBadRows");
-        run("logFileProcessorAlwaysClosesItsReader");
-        run("fileTallyCannotBeChangedAfterItIsBuilt");
-        run("fileTallyMergeAddsCountsAndDropsDuplicateNotes");
-        run("totalsNeverOverflowSilently");
-        run("methodsRejectBadArguments");
-        run("batchTallyMergesInFileNameOrder");
-        run("batchTallyFailsWholeRunWhenOneWorkerFails");
-        run("batchTallyMatchesExpectedTotals");
+        for (Map.Entry<String, Action> test : allTests().entrySet()) {
+            run(test.getKey(), test.getValue());
+        }
 
         int total = passed + failed;
         if (failed > 0) {
@@ -47,23 +67,10 @@ public final class BatchTallyTest {
         System.out.println("All BatchTallyTest checks passed (" + passed + "/" + total + ").");
     }
 
-    /** Runs one test by name and records whether it passed. */
-    private static void run(String testName) {
+    /** Runs one test and records whether it passed. */
+    private static void run(String testName, Action test) {
         try {
-            switch (testName) {
-                case "runTypeAcceptsOnlyKnownValues" -> runTypeAcceptsOnlyKnownValues();
-                case "shiftRecordRejectsBadValues" -> shiftRecordRejectsBadValues();
-                case "logParserReportsFileLineAndRowForBadRows" -> logParserReportsFileLineAndRowForBadRows();
-                case "logFileProcessorAlwaysClosesItsReader" -> logFileProcessorAlwaysClosesItsReader();
-                case "fileTallyCannotBeChangedAfterItIsBuilt" -> fileTallyCannotBeChangedAfterItIsBuilt();
-                case "fileTallyMergeAddsCountsAndDropsDuplicateNotes" -> fileTallyMergeAddsCountsAndDropsDuplicateNotes();
-                case "totalsNeverOverflowSilently" -> totalsNeverOverflowSilently();
-                case "methodsRejectBadArguments" -> methodsRejectBadArguments();
-                case "batchTallyMergesInFileNameOrder" -> batchTallyMergesInFileNameOrder();
-                case "batchTallyFailsWholeRunWhenOneWorkerFails" -> batchTallyFailsWholeRunWhenOneWorkerFails();
-                case "batchTallyMatchesExpectedTotals" -> batchTallyMatchesExpectedTotals();
-                default -> throw new AssertionError("no test called " + testName);
-            }
+            test.run();
             passed++;
             System.out.println("[PASS] " + testName);
         } catch (AssertionError e) {
@@ -259,14 +266,14 @@ public final class BatchTallyTest {
                 "dataDir must not be null", () -> new BatchTally().tally(null, 4));
         checkThrows(test, "tally 0 threads", IllegalArgumentException.class,
                 "threads must be >= 1, got: 0", () -> new BatchTally().tally(Paths.get("data"), 0));
-        checkThrows(test, "openLog null", NullPointerException.class,
-                "file must not be null", () -> BatchTally.openLog(null));
+        checkThrows(test, "LogReaders.open null", NullPointerException.class,
+                "file must not be null", () -> LogReaders.open(null));
         checkThrows(test, "listData null", NullPointerException.class,
                 "dataDir must not be null", () -> BatchTally.listData(null));
         checkThrows(test, "stress 0 runs", IllegalArgumentException.class,
-                "runs must be >= 1, got: 0", () -> BatchTally.stress(0, 1));
+                "runs must be >= 1, got: 0", () -> StressHarness.stress(Paths.get("data"), 0, 1, System.out));
         checkThrows(test, "stress 0 threads", IllegalArgumentException.class,
-                "threads must be >= 1, got: 0", () -> BatchTally.stress(1, 0));
+                "threads must be >= 1, got: 0", () -> StressHarness.stress(Paths.get("data"), 1, 0, System.out));
     }
 
     /** Files are sorted by name, so the held-run notes always come out in the same order. */
@@ -353,7 +360,124 @@ public final class BatchTallyTest {
         checkReaders(test, "150 data files", 150, 150);
     }
 
+    /** The printed report lists lines in name order, then held cases, then the grand total. */
+    private static void reportPrintsLinesInNameOrder() throws Exception {
+        String test = "reportPrintsLinesInNameOrder";
+        Path folder = Files.createTempDirectory("cannery-test");
+        try {
+            writeLog(folder, "LINE_B_shift01.log", "LINE_B,LINE_B-S1-1,STANDARD,20");
+            writeLog(folder, "LINE_A_shift01.log",
+                    "LINE_A,LINE_A-S1-1,STANDARD,10",
+                    "LINE_A,LINE_A-S1-2,QUALITY_HOLD,5");
+
+            ByteArrayOutputStream captured = new ByteArrayOutputStream();
+            new BatchTally().runOnce(folder, 2, new PrintStream(captured, true, StandardCharsets.UTF_8));
+
+            checkEquals(test, "report lines",
+                    List.of("Shippable cases per line:",
+                            "  LINE_A: 10",
+                            "  LINE_B: 20",
+                            "Held cases: 5 (1 held runs)",
+                            "Grand shippable total: 30"),
+                    outputLines(captured));
+        } finally {
+            deleteFolder(folder);
+        }
+    }
+
+    /** The command line keeps its old commands and defaults, and rejects bad words and numbers clearly. */
+    private static void commandLineParsesArgumentsAndRejectsBadOnes() {
+        String test = "commandLineParsesArgumentsAndRejectsBadOnes";
+        checkEquals(test, "no arguments is a default tally",
+                new BatchTally.Command("tally", 0, BatchTally.DEFAULT_TALLY_THREADS), BatchTally.parseCommand(new String[0]));
+        checkEquals(test, "run is a default tally",
+                new BatchTally.Command("tally", 0, BatchTally.DEFAULT_TALLY_THREADS), BatchTally.parseCommand(new String[]{"run"}));
+        checkEquals(test, "tally 16",
+                new BatchTally.Command("tally", 0, 16), BatchTally.parseCommand(new String[]{"tally", "16"}));
+        checkEquals(test, "tally with no number",
+                new BatchTally.Command("tally", 0, BatchTally.DEFAULT_TALLY_THREADS), BatchTally.parseCommand(new String[]{"tally"}));
+        checkEquals(test, "generate",
+                new BatchTally.Command("generate", 0, 0), BatchTally.parseCommand(new String[]{"generate"}));
+        checkEquals(test, "stress 100 1",
+                new BatchTally.Command("stress", 100, 1), BatchTally.parseCommand(new String[]{"stress", "100", "1"}));
+        checkEquals(test, "stress with defaults",
+                new BatchTally.Command("stress", BatchTally.DEFAULT_STRESS_RUNS, BatchTally.DEFAULT_STRESS_THREADS),
+                BatchTally.parseCommand(new String[]{"stress"}));
+
+        checkThrows(test, "unknown command", IllegalArgumentException.class,
+                "Unknown command: 'tallly'", () -> BatchTally.parseCommand(new String[]{"tallly"}));
+        checkThrows(test, "threads not a number", IllegalArgumentException.class,
+                "threads must be a whole number, got: 'many'", () -> BatchTally.parseCommand(new String[]{"tally", "many"}));
+        checkThrows(test, "zero threads", IllegalArgumentException.class,
+                "threads must be >= 1, got: 0", () -> BatchTally.parseCommand(new String[]{"tally", "0"}));
+        checkThrows(test, "negative runs", IllegalArgumentException.class,
+                "runs must be >= 1, got: -3", () -> BatchTally.parseCommand(new String[]{"stress", "-3", "4"}));
+        checkThrows(test, "too many arguments", IllegalArgumentException.class,
+                "Too many arguments for 'generate': expected at most 0, got 1",
+                () -> BatchTally.parseCommand(new String[]{"generate", "now"}));
+        checkThrows(test, "null args", NullPointerException.class,
+                "args must not be null", () -> BatchTally.parseCommand(null));
+    }
+
+    /** The generator rebuilds the same logs as data/, and its EXPECTED.txt matches a real tally of them. */
+    private static void generatorWritesLogsMatchingItsExpectedFile() throws Exception {
+        String test = "generatorWritesLogsMatchingItsExpectedFile";
+        Path folder = Files.createTempDirectory("cannery-test");
+        try {
+            writeLog(folder, "OLD_stale.log", "LINE_A,R1,STANDARD,999999");
+
+            ByteArrayOutputStream captured = new ByteArrayOutputStream();
+            LogGenerator.Expected written = LogGenerator.generate(folder, new PrintStream(captured, true, StandardCharsets.UTF_8));
+
+            checkEquals(test, "old log files are removed", false, Files.exists(folder.resolve("OLD_stale.log")));
+            checkEquals(test, "file count", LogGenerator.FILES, BatchTally.listData(folder).size());
+            checkEquals(test, "EXPECTED.txt matches the returned answer", written, LogGenerator.Expected.read(folder));
+            checkEquals(test, "same seed gives the same answer as data/", LogGenerator.Expected.read(Paths.get("data")), written);
+            checkEquals(test, "printed summary",
+                    List.of("Generated 150 files. Expected: grand total " + written.grandTotal() + ", held cases "
+                            + written.heldCases() + ", " + written.heldRunNotes() + " held-run notes."),
+                    outputLines(captured));
+
+            BatchTally job = new BatchTally();
+            checkEquals(test, "tally of generated logs: grand total", written.grandTotal(), job.tally(folder, 4));
+            checkEquals(test, "tally of generated logs: held cases", written.heldCases(), job.heldCases);
+            checkEquals(test, "tally of generated logs: held-run notes", written.heldRunNotes(), job.warnings.size());
+        } finally {
+            deleteFolder(folder);
+        }
+    }
+
+    /** The stress tool counts correct and failed runs, and prints why a run failed instead of hiding it. */
+    private static void stressHarnessReportsFailuresWithTheirCause() throws Exception {
+        String test = "stressHarnessReportsFailuresWithTheirCause";
+        Path folder = Files.createTempDirectory("cannery-test");
+        try {
+            writeLog(folder, "LINE_A_shift01.log",
+                    "LINE_A,LINE_A-S1-1,STANDARD,100",
+                    "LINE_A,LINE_A-S1-2,QUALITY_HOLD,7");
+            Files.writeString(folder.resolve(LogGenerator.EXPECTED_FILENAME), "100,7,1\n");
+
+            StressHarness.Result good = StressHarness.stress(folder, 3, 2, new PrintStream(new ByteArrayOutputStream()));
+            checkEquals(test, "good data: result",
+                    new StressHarness.Result(3, 0, 0, 3, 3), good);
+
+            writeLog(folder, "LINE_B_shift01.log", "LINE_B,LINE_B-S1-1,STANDARD,-5");
+            ByteArrayOutputStream captured = new ByteArrayOutputStream();
+            StressHarness.Result bad = StressHarness.stress(folder, 2, 2, new PrintStream(captured, true, StandardCharsets.UTF_8));
+            checkEquals(test, "bad row: result", new StressHarness.Result(2, 2, 2, 4, 4), bad);
+            String output = captured.toString(StandardCharsets.UTF_8);
+            checkEquals(test, "bad row: the cause is printed", true,
+                    output.contains("failed with: java.lang.IllegalArgumentException: Invalid record in LINE_B_shift01.log at line 1"));
+        } finally {
+            deleteFolder(folder);
+        }
+    }
+
     // ---------------------------------------------------------------- helpers
+
+    private static List<String> outputLines(ByteArrayOutputStream captured) {
+        return List.of(captured.toString(StandardCharsets.UTF_8).split("\\R"));
+    }
 
     private static void checkEquals(String test, String what, Object expected, Object actual) {
         if (!Objects.equals(expected, actual)) {
@@ -391,8 +515,8 @@ public final class BatchTallyTest {
     }
 
     private static void checkReaders(String test, String what, int expectedOpened, int expectedClosed) {
-        checkEquals(test, what + ": readers opened", expectedOpened, BatchTally.READERS_OPENED.get());
-        checkEquals(test, what + ": readers closed", expectedClosed, BatchTally.READERS_CLOSED.get());
+        checkEquals(test, what + ": readers opened", expectedOpened, LogReaders.OPENED.get());
+        checkEquals(test, what + ": readers closed", expectedClosed, LogReaders.CLOSED.get());
     }
 
     private static void checkNoPartialTotals(String test, String what, BatchTally job) {
@@ -402,8 +526,7 @@ public final class BatchTallyTest {
     }
 
     private static void resetReaderCounters() {
-        BatchTally.READERS_OPENED.set(0);
-        BatchTally.READERS_CLOSED.set(0);
+        LogReaders.resetCounters();
     }
 
     private static Path writeLog(Path folder, String fileName, String... rows) throws IOException {
